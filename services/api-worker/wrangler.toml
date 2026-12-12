@@ -1,0 +1,23 @@
+name = "anyjob-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# D1 database (created by scripts/deploy-worker.sh; id patched in at deploy time)
+[[d1_databases]]
+binding = "DB"
+database_name = "anyjob-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+ESCROW_MODE = "demo-ledger"
+DEMO_MODE = "true"
+ANYJOB_FEE_BPS = "250"
+ANYJOB_ESCROW_PROGRAM_ID = "5hjYiHEBUG5hA9Kc9uuLsNEow9kLrHEKtdCedXAYVvYq"
+SOLANA_RPC_URL = "https://api.devnet.solana.com"
+# Public addresses only (no private keys in the Worker). These match the
+# verifier/treasury wallets of the Node deployment.
+VERIFIER_ADDRESS = "56CB2fzKcF1RUcW8UchzAw8zjaTgpqDuRddQ5DsiV6Av"
+TREASURY_ADDRESS = "GJBroZ3XXhaRQmg4MYLhhfgtvUcLLEP2k3UeoA88JCUc"
+ANYJOB_USDC_MINT = "4zMMC9srt5Ri5X14rLrRxaDLTwTzhjpBSxYbzWX3vkJ"
+ANYJOB_USDT_MINT = "FaVDAVsExcTpc4s4aP69VhgthkXjS4sPQdEo3gtCVdtk"

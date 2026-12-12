@@ -10,7 +10,8 @@ services:
   - type: web
     name: anyjob-api
     runtime: docker
-    plan: free
+    # plan omitted on purpose: defaults to the Free instance (explicit `plan: free`
+    # fails blueprint validation with need_payment_info on this workspace type)
     dockerfilePath: ./services/api/Dockerfile
     dockerContext: ./services/api
     healthCheckPath: /v1/health

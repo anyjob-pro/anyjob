@@ -155,7 +155,7 @@ except Exception: print("0 0")' 2>/dev/null || echo "0 0")
 fi
 
 # =====================================================================
-section "Render (API host — free web service, not yet provisioned unless noted)"
+section "Render (API host candidate — BLOCKED: requires payment info, even for free plan)"
 # =====================================================================
 echo "  quota (Hobby workspace, free): 750 instance-hours/month · 5 GB bandwidth/month · ~500 build-min/month"
 if [ -n "${RENDER_API_KEY:-}" ] && command -v curl >/dev/null 2>&1; then
@@ -182,6 +182,24 @@ if command -v curl >/dev/null 2>&1; then
   CODE=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' "$RENDER_HEALTH_URL" 2>/dev/null || echo 000)
   echo "  health probe $RENDER_HEALTH_URL -> HTTP $CODE (000/404 = not provisioned yet; 200 = live)"
 fi
+
+# =====================================================================
+section "Cloudflare Workers + D1 (API host — free tier, no card)"
+# =====================================================================
+CF_HEALTH_URL="${CF_HEALTH_URL:-https://anyjob-api.workers.dev/v1/health}"
+echo "  quota (Workers Free): 100,000 requests/day (resets midnight UTC) · 10 ms CPU/request · 128 MB memory"
+echo "  D1 (free): persistent SQL storage; live request counts are in the Cloudflare dashboard (Workers → Metrics)."
+if command -v curl >/dev/null 2>&1; then
+  CODE=$(curl -sS -m 15 -o /tmp/anyjob-cf-health.json -w '%{http_code}' "$CF_HEALTH_URL" 2>/dev/null || echo 000)
+  if [ "$CODE" = "200" ]; then
+    printf "  health probe %s -> HTTP 200 (live)\n" "$CF_HEALTH_URL"
+    grep -o '"runtime":"[^"]*"' /tmp/anyjob-cf-health.json 2>/dev/null | sed 's/^/  /' || true
+    grep -o '"jobs":[0-9]*' /tmp/anyjob-cf-health.json 2>/dev/null | sed 's/^/  counts./' || true
+  else
+    echo "  health probe $CF_HEALTH_URL -> HTTP $CODE (not deployed yet — see services/api-worker/README.md)"
+  fi
+fi
+if [ -f "$HOME/.config/anyjob/cloudflare.env" ]; then echo "  cloudflare.env present (token configured locally)"; else echo "  no ~/.config/anyjob/cloudflare.env yet"; fi
 
 # =====================================================================
 section "Solana Devnet public RPC (no account / no API key)"

@@ -1,0 +1,19 @@
+{
+  "name": "@anyjob-pro/api-worker",
+  "version": "0.1.0",
+  "description": "AnyJob REST API on Cloudflare Workers + D1 (free tier, no card). Port of ../api for edge hosting.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/",
+    "d1:create": "wrangler d1 create anyjob-db",
+    "d1:schema": "wrangler d1 execute anyjob-db --file=./schema.sql --remote"
+  },
+  "engines": { "node": ">=20" },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
