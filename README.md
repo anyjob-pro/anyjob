@@ -71,6 +71,33 @@ Read the detailed breakdown in **[PLAN.md](./PLAN.md)**.
 
 ---
 
+## Implemented (MVP, Stages 1–4)
+
+Live on free-tier infrastructure (Solana Devnet, no paid services, no API keys):
+
+- **Web UI** (`apps/web/`, static, no build step): Live Job Board with deadline countdowns,
+  Post a Job with dry-run validation, Job Workspace (claim/submit/release with live sandbox
+  logs), Statements & Proof (date-range filter, Solscan links, CSV export). Connect
+  Phantom/Solflare/Backpack or use the built-in demo wallet + 🚰 faucet.
+  Deployed: GitHub Pages (`gh-pages` branch) and same-origin from the API server.
+  Redeploy: `bash scripts/deploy-pages.sh` or `bash scripts/deploy-surge.sh` (after one-time `surge login`).
+- **REST API** (`services/api/`, Node ≥20, SQLite via better-sqlite3 with JSON fallback):
+  `GET /v1/health`, `GET /v1/auth/nonce`, `GET/POST /v1/jobs`, `POST /v1/jobs/dry-run`,
+  `POST /v1/jobs/:id/claim|submit|release|refund-tx`, `GET /v1/jobs/:id/result`,
+  `GET /v1/proof`, `GET /v1/balances`, `POST /v1/faucet`, `GET /v1/openapi.json`.
+  Wallet-signature auth (single-use nonces), 1-active-lock-per-contractor, lock expiry
+  sweeper, and a verification sandbox (JSON Schema via AJV, SHA-256 match, allowlisted
+  `node --test` / `pytest` / `unittest` in a temp dir with timeout + scrubbed env).
+  Escrow runs in `demo-ledger` mode: PDAs are derived exactly as on-chain
+  (verified against @solana/web3.js) and `create_escrow` returns the real unsigned
+  Anchor instruction; flip `ESCROW_MODE=onchain` after deploying `../protocol`.
+- **Tests:** `cd services/api && npm install && npm test` (26 tests: auth, locks, expiry,
+  all three sandbox types, settlement fee split, deadline refund, proof/CSV) and
+  `npm run e2e` (full client→contractor lifecycle against a local or deployed API).
+- **Run locally:** `cd services/api && npm install && npm start` → http://127.0.0.1:8787
+  (serves the web UI too). Production here runs under systemd (`anyjob-api` +
+  `anyjob-tunnel` Cloudflare Tunnel); see the deployment handoff in the repo root notes.
+
 ## Links & Contact
 
 * **Web App:** [https://anyjob.pro](https://anyjob.pro)
