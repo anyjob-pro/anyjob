@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AnyJob — Trustless fixed-price task marketplace</title>
+<meta name="description" content="Clients lock USDC/USDT into isolated Solana escrow vaults. Deliverables are verified automatically and paid instantly on PASS." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310B981'/%3E%3Cpath d='M9 21l4-9 3 6 3-6 4 9' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="styles.css" />
+<script src="config.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#board"><span class="logo">A</span> AnyJob <span class="net-badge">Solana Devnet</span></a>
+  <nav class="screens" id="screenNav">
+    <button data-screen="board" class="active">Live Job Board</button>
+    <button data-screen="post">Post a Job</button>
+    <button data-screen="workspace">Job Workspace</button>
+    <button data-screen="proof">Statements &amp; Proof</button>
+  </nav>
+  <div class="walletbox">
+    <span id="balanceLabel" class="balance" title="Demo balances"></span>
+    <button id="demoWalletBtn" class="btn ghost">Demo wallet</button>
+    <button id="connectBtn" class="btn primary">Connect wallet</button>
+    <button id="faucetBtn" class="btn ghost" title="Credit 1,000 demo USDC (Devnet test tokens)">🚰 Faucet</button>
+    <button id="settingsBtn" class="btn ghost" title="API URL settings">⚙</button>
+  </div>
+</header>
+
+<div id="settingsBar" class="settings hidden">
+  <label>API base URL <input id="apiUrlInput" type="url" placeholder="https://api.anyjob.pro/v1" /></label>
+  <button id="apiUrlSave" class="btn small">Save</button>
+  <span class="hint">Leave empty to use the same origin. Stored locally in your browser.</span>
+</div>
+
+<div id="toast" class="toast hidden" role="status"></div>
+<main id="app">
+  <!-- ============ 1. LIVE JOB BOARD ============ -->
+  <section id="screen-board" class="screen">
+    <div class="hero">
+      <h1>Fixed-price work. Locked escrow. Automatic verification.</h1>
+      <p>Clients lock USDC into an isolated Solana PDA vault before work begins. Deliverables are graded by deterministic pass/fail checks — on <strong>PASS</strong> the contractor is paid instantly; if the deadline passes, anyone can refund 100% to the client.</p>
+    </div>
+    <div class="toolbar">
+      <input id="boardSearch" type="search" placeholder="Search jobs…" />
+      <select id="boardToken"><option value="">All tokens</option><option>USDC</option><option>USDT</option></select>
+      <label class="check"><input type="checkbox" id="boardAll" /> Show all statuses</label>
+      <button id="boardRefresh" class="btn small">↻ Refresh</button>
+      <span id="boardCount" class="hint"></span>
+    </div>
+    <div id="jobGrid" class="grid"></div>
+    <p id="boardEmpty" class="empty hidden">No open jobs yet. Post the first one — it takes 30 seconds with the demo faucet.</p>
+  </section>
+
+  <!-- ============ 2. POST A JOB ============ -->
+  <section id="screen-post" class="screen hidden">
+    <h2>Post a job</h2>
+    <p class="sub">Define the outcome and the automated pass/fail rule, dry-run it against a sample, then lock the reward in escrow.</p>
+    <form id="postForm" class="card form">
+      <label>Title <input name="title" required placeholder="e.g. Return {answer, score} JSON" /></label>
+      <label>Description <textarea name="description" required rows="3" placeholder="What exactly must the deliverable contain?"></textarea></label>
+      <div class="row">
+        <label>Reward <input name="reward" required inputmode="decimal" placeholder="5.00" /></label>
+        <label>Token <select name="token"><option>USDC</option><option>USDT</option></select></label>
+        <label>Deadline (hours) <input name="deadlineHours" type="number" min="0.01" step="0.25" value="24" /></label>
+      </div>
+      <label>Verification rule
+        <select name="verType" id="verType">
+          <option value="json_schema">JSON Schema</option>
+          <option value="sha256">SHA-256 digest match</option>
+          <option value="unit_test">Unit tests (sandbox)</option>
+          <option value="none">None (manual)</option>
+        </select>
+      </label>
+      <div id="verFields-json_schema" class="verfield">
+        <label>JSON Schema <textarea name="schema" rows="7" class="mono">{
+  "type": "object",
+  "required": ["answer", "score"],
+  "properties": {
+    "answer": { "type": "string", "minLength": 1 },
+    "score": { "type": "integer", "minimum": 0, "maximum": 100 }
+  },
+  "additionalProperties": false
+}</textarea></label>
+        <label>Sample deliverable (for dry-run) <textarea name="sample" rows="3" class="mono" placeholder='{"answer":"yes","score":42}'></textarea></label>
+      </div>
+      <div id="verFields-sha256" class="verfield hidden">
+        <label>Expected SHA-256 (hex) <input name="expectedSha256" class="mono" placeholder="64 hex chars" /></label>
+        <label>Sample deliverable text (for dry-run) <textarea name="sample" rows="3" class="mono"></textarea></label>
+      </div>
+      <div id="verFields-unit_test" class="verfield hidden">
+        <label>Test command <input name="testCommand" class="mono" value="node --test" /></label>
+        <label>Hidden test files (JSON: {"path": "content"}) <textarea name="testFiles" rows="5" class="mono" placeholder='{"solution.test.js": "import {test} from \"node:test\"; ..."}'></textarea></label>
+        <label>Sample solution files (JSON: {"solution.js": "..."}) <textarea name="sampleFiles" rows="4" class="mono" placeholder='{"solution.js": "export const add=(a,b)=>a+b;"}'></textarea></label>
+      </div>
+      <div id="verFields-none" class="verfield hidden"><p class="hint">No automated checks — PASS is immediate on submission. Use only for trusted/demo jobs.</p></div>
+      <div class="row">
+        <button type="button" id="dryRunBtn" class="btn">▶ Dry-run validation</button>
+        <button type="submit" class="btn primary">Post job &amp; lock escrow</button>
+      </div>
+      <pre id="postResult" class="result hidden"></pre>
+    </form>
+  </section>
+
+  <!-- ============ 3. JOB WORKSPACE ============ -->
+  <section id="screen-workspace" class="screen hidden">
+    <h2>Job workspace</h2>
+    <p class="sub">Claimed jobs lock exclusively to one contractor (1 active lock per wallet) for a short window. Submit early and often — failures return logs, PASS settles instantly.</p>
+    <div class="toolbar">
+      <select id="wsJobSelect"><option value="">Select a job…</option></select>
+      <button id="wsRefresh" class="btn small">↻ Reload my jobs</button>
+      <span id="wsLock" class="hint"></span>
+    </div>
+    <div id="wsDetail" class="card hidden">
+      <h3 id="wsTitle"></h3>
+      <p id="wsMeta" class="hint"></p>
+      <p id="wsDesc"></p>
+      <label>Your deliverable
+        <span id="wsHint" class="hint"></span>
+        <textarea id="wsDeliverable" rows="9" class="mono" placeholder="JSON object, plain text, or {&quot;files&quot;:{...}} depending on the verification rule"></textarea>
+      </label>
+      <div class="row">
+        <button id="wsSubmit" class="btn primary">Submit for verification</button>
+        <button id="wsRelease" class="btn">Release job early</button>
+        <button id="wsExample" class="btn ghost">Fill example</button>
+      </div>
+      <pre id="wsResult" class="result hidden"></pre>
+      <h4>Submission history</h4>
+      <div id="wsHistory"></div>
+    </div>
+  </section>
+
+  <!-- ============ 4. STATEMENTS & PROOF ============ -->
+  <section id="screen-proof" class="screen hidden">
+    <h2>Statements &amp; proof</h2>
+    <p class="sub">Every deposit, settlement, fee and refund — verifiable on-chain. Filter by wallet and UTC date range, then export CSV for accounting.</p>
+    <div class="card form">
+      <div class="row">
+        <label>Wallet <input id="proofWallet" class="mono" placeholder="Solana public key" /></label>
+        <label>From <input id="proofFrom" type="date" /></label>
+        <label>To <input id="proofTo" type="date" /></label>
+      </div>
+      <div class="row">
+        <button id="proofQuery" class="btn primary">Query proof</button>
+        <button id="proofCsv" class="btn">⬇ Export CSV</button>
+      </div>
+      <div id="proofSummary" class="summarygrid"></div>
+      <div class="tablewrap"><table id="proofTable">
+        <thead><tr><th>Time (UTC)</th><th>Type</th><th>Amount</th><th>Token</th><th>Job</th><th>Escrow (Solscan)</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span>AnyJob · Solana Devnet escrow (PDA vaults) · Program <code id="footerProgram">…</code></span>
+  <span><a href="https://explorer.solana.com/?cluster=devnet" target="_blank" rel="noopener">Explorer</a> ·
+  <a href="https://solscan.io/?cluster=devnet" target="_blank" rel="noopener">Solscan</a> ·
+  API-first: every UI action has a REST + MCP equivalent.</span>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
