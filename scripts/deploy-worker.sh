@@ -25,12 +25,19 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ENV_FILE="${CLOUDFLARE_ENV_FILE:-$HOME/.config/anyjob/cloudflare.env}"
 if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
-if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-  echo "Missing CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID — create them per the steps at the top of this script ($ENV_FILE)." >&2
-  exit 1
-fi
 cd services/api-worker
 [ -d node_modules ] || npm install --no-audit --no-fund
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+  # Fall back to an interactive `wrangler login` OAuth session stored by wrangler itself.
+  if npx wrangler whoami >/dev/null 2>&1; then
+    echo "No API token env — using existing wrangler login session."
+    unset CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+  else
+    echo "Missing CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID and no wrangler login session." >&2
+    echo "Create them per the steps at the top of this script ($ENV_FILE), or run: cd services/api-worker && npx wrangler login" >&2
+    exit 1
+  fi
+fi
 
 DB_ID=$(npx wrangler d1 list --json 2>/dev/null | python3 -c 'import json,sys
 try:
