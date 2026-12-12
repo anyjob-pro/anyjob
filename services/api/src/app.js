@@ -208,6 +208,7 @@ export async function createApp(config = loadConfig()) {
       accounts: [
         { pubkey: job.escrowPda, signer: false, writable: true, name: "escrow" },
         { pubkey: job.vaultPda, signer: false, writable: true, name: "vault" },
+        { pubkey: tokenMint, signer: false, writable: false, name: "token_mint" },
         { pubkey: config.verifierAddress, signer: true, writable: true, name: "verifier" },
         { pubkey: job.contractor, signer: false, writable: true, name: "contractor" },
         { pubkey: getAssociatedTokenAddress(job.contractor, tokenMint).address, signer: false, writable: true, name: "contractor_token_account" },
