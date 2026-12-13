@@ -1,19 +1,22 @@
 # Render Blueprint — free-tier API hosting (no code runs on the dev server).
-# One-time setup (browser, ~2 min, GitHub login):
-#   1. https://dashboard.render.com → New → Blueprint
-#   2. Connect github.com/anyjob-pro/anyjob, branch main — Render reads this file.
-#   3. Apply. Service goes live at https://anyjob-api.onrender.com
-# Notes: free web services spin down when idle (first request wakes in ~30-60s)
-# and the filesystem is ephemeral (data resets on redeploy) — re-seed after a
-# reset with: ANYJOB_API_URL=https://anyjob-api.onrender.com/v1 node services/api/scripts/seed-demo.mjs
+# NOTE: the live service `anyjob-api` (srv-dcfhr7t6e07s73cpmn80) was provisioned
+# via the Render API on 2026-12-13 (payment info required by Render even for free
+# plans). This blueprint mirrors that live spec (rootDir + Dockerfile) so a fresh
+# workspace can recreate it: dashboard.render.com → New → Blueprint → connect
+# github.com/anyjob-pro/anyjob → Apply.
+# Free-instance caveats: spins down after 15 min idle (wakes in ~1 min, ~0.25h per
+# wake), local filesystem/ephemeral DB is wiped on spin-down/redeploy — re-seed
+# after a reset with:
+#   ANYJOB_API_URL=https://anyjob-api.onrender.com/v1 node services/api/scripts/seed-demo.mjs
+# Quotas (tracked live by scripts/usage.sh): 750 instance-hours/mo, 5 GB
+# bandwidth/mo, ~500 build-min/mo per workspace.
 services:
   - type: web
     name: anyjob-api
     runtime: docker
-    # plan omitted on purpose: defaults to the Free instance (explicit `plan: free`
-    # fails blueprint validation with need_payment_info on this workspace type)
-    dockerfilePath: ./services/api/Dockerfile
-    dockerContext: ./services/api
+    rootDir: services/api
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /v1/health
     envVars:
       - key: ESCROW_MODE

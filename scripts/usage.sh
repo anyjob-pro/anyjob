@@ -155,33 +155,134 @@ except Exception: print("0 0")' 2>/dev/null || echo "0 0")
 fi
 
 # =====================================================================
-section "Render (API host candidate — BLOCKED: requires payment info, even for free plan)"
+section "Render (anyjob-api — free web service)"
 # =====================================================================
-echo "  quota (Hobby workspace, free): 750 instance-hours/month · 5 GB bandwidth/month · ~500 build-min/month"
-if [ -n "${RENDER_API_KEY:-}" ] && command -v curl >/dev/null 2>&1; then
-  SVCS=$(curl -sS -m 15 -H "Authorization: Bearer $RENDER_API_KEY" -H "Accept: application/json" \
-    "https://api.render.com/v1/services?limit=20" 2>/dev/null || true)
-  HIT=$(printf '%s' "$SVCS" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-    for s in d:
-        svc=s.get("service",s)
-        if svc.get("name")=="'"$RENDER_SERVICE_NAME"'":
-            print(svc.get("servicePlan") or svc.get("plan") or "?"); break
-except Exception: pass' 2>/dev/null || true)
-  if [ -n "$HIT" ]; then
-    echo "  service '$RENDER_SERVICE_NAME' found (plan: $HIT) — live hours/bandwidth: Render Dashboard → Billing → Monthly Included Usage (not in public API)"
-  else
-    echo "  service '$RENDER_SERVICE_NAME' NOT FOUND in workspace — create it: dashboard.render.com → New → Blueprint → anyjob-pro/anyjob"
-  fi
+# Auto-load the locally saved API key (never print it).
+if [ -z "${RENDER_API_KEY:-}" ] && [ -f "$HOME/.config/anyjob/render.env" ]; then
+  set -a; . "$HOME/.config/anyjob/render.env"; set +a
+fi
+if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && [ -n "${RENDER_API_KEY:-}" ]; then
+  RENDER_SERVICE_NAME="$RENDER_SERVICE_NAME" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error, datetime
+
+KEY = os.environ["RENDER_API_KEY"]
+NAME = os.environ.get("RENDER_SERVICE_NAME", "anyjob-api")
+BASE = "https://api.render.com/v1"
+
+def get(path):
+    req = urllib.request.Request(f"{BASE}/{path}", headers={"Authorization": f"Bearer {KEY}", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode() or "null")
+    except urllib.error.HTTPError as e:
+        try: return e.code, json.loads(e.read().decode() or "null")
+        except Exception: return e.code, None
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+def bar(used, total, width=20):
+    if total <= 0: return "(no cap)"
+    n = int(used / total * width + 0.5)
+    n = max(0, min(width, n))
+    return "█" * n + "░" * (width - n)
+
+def row(label, used, total, unit="", decimals=2):
+    pct = (used / total * 100) if total > 0 else 0
+    print(f"  {label:<46} {used:>10.{decimals}f} / {total:<8g} {unit:<3} {bar(used,total)}  used {pct:.2f}% · left {100-pct:.2f}%")
+    return pct
+
+now = datetime.datetime.now(datetime.timezone.utc)
+mstart = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+mstart_s = mstart.strftime("%Y-%m-%dT%H:%M:%SZ")
+now_s = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+days_in_month = (mstart.replace(month=mstart.month % 12 + 1, day=1) - mstart).days if mstart.month < 12 else 31
+# (Dec handled: next month is Jan of next year — compute generically)
+if mstart.month == 12:
+    nm = mstart.replace(year=mstart.year + 1, month=1, day=1)
+else:
+    nm = mstart.replace(month=mstart.month + 1, day=1)
+days_in_month = (nm - mstart).days
+elapsed_frac = max((now - mstart).total_seconds(), 1) / (days_in_month * 86400)
+
+code, services = get("services?limit=50")
+svc = None
+if isinstance(services, list):
+    for entry in services:
+        s = entry.get("service", entry) if isinstance(entry, dict) else entry
+        if isinstance(s, dict) and s.get("name") == NAME:
+            svc = s; break
+if not svc:
+    print(f"  service '{NAME}' NOT FOUND via API — quotas (free): 750 instance-hours/mo · 5 GB bandwidth/mo · ~500 build-min/mo, all at 0% (not provisioned)")
+    sys.exit(0)
+
+sd = svc.get("serviceDetails", {}) or {}
+print(f"  service: {svc.get('id')}  plan: {sd.get('plan','?')}  url: {sd.get('url','?')}  suspended: {svc.get('suspended','?')}")
+created_s = svc.get("createdAt", mstart_s)
+window_start = max(mstart_s, created_s[:19] + "Z" if created_s else mstart_s)
+
+# --- bandwidth (sum metric values, converted to GB) ---
+code, bw = get(f"metrics/bandwidth?resource={svc['id']}&startTime={window_start}&endTime={now_s}")
+bw_gb = 0.0
+if isinstance(bw, list):
+    for series in bw:
+        unit = (series.get("unit") or "gb").lower()
+        conv = {"gb": 1, "mb": 1/1000, "kb": 1/1e6, "b": 1/1e9}.get(unit, 1)
+        for v in series.get("values", []) or []:
+            try: bw_gb += float(v.get("value", 0)) * conv
+            except Exception: pass
+
+# --- instance-hours estimate from CPU metric coverage (1 datapoint @60s ≈ 1 min awake) ---
+code, cpu = get(f"metrics/cpu?resource={svc['id']}&startTime={window_start}&endTime={now_s}&resolutionSeconds=60")
+points = 0
+if isinstance(cpu, list):
+    for series in cpu:
+        points += len(series.get("values", []) or [])
+inst_hours = points * 60 / 3600
+
+# --- build minutes from deploy durations this month ---
+code, deps = get(f"services/{svc['id']}/deploys?limit=100")
+build_min = 0.0; ndeps = 0
+if isinstance(deps, list):
+    for entry in deps:
+        d = entry.get("deploy", entry) if isinstance(entry, dict) else entry
+        if not isinstance(d, dict): continue
+        c, f = d.get("createdAt"), d.get("finishedAt")
+        if c and f:
+            try:
+                ct = datetime.datetime.fromisoformat(c.replace("Z", "+00:00"))
+                ft = datetime.datetime.fromisoformat(f.replace("Z", "+00:00"))
+                if ct >= mstart:
+                    build_min += max((ft - ct).total_seconds(), 0) / 60; ndeps += 1
+            except Exception: pass
+
+print(f"  month-to-date since {window_start} (quota month resets on the 1st, UTC):")
+p1 = row("instance-hours est. (free quota)", inst_hours, 750, "h")
+if bw_gb < 0.01:
+    p2 = row("bandwidth (free quota)", bw_gb * 1000, 5000, "MB")
+else:
+    p2 = row("bandwidth (free quota)", bw_gb, 5, "GB", decimals=4)
+p3 = row(f"build minutes, {ndeps} deploys (free quota)", build_min, 500, "min")
+for label, pctv, used, total in [("instance-hours", p1, inst_hours, 750), ("bandwidth", p2, bw_gb, 5), ("build minutes", p3, build_min, 500)]:
+    proj = (used / elapsed_frac) if elapsed_frac > 0 else used
+    if pctv >= 80:
+        print(f"  ⚠️  {label}: {pctv:.1f}% used — approaching free quota ({total}); check dashboard before it suspends services")
+    elif elapsed_frac > 0.05 and proj > total:
+        print(f"  🔶 {label}: pace projects ~{proj:.1f} by month-end (> {total} quota) at current rate — watch it (usage.sh too often also wakes the service ~15 min each probe)")
+print("  notes: instance-hours estimated from CPU-metric coverage (@60s datapoints ÷ 60); bandwidth summed from metrics API (unit-converted).")
+print("         free services spin down after 15 min idle — spin-down pauses instance-hours but wipes the local filesystem/DB (re-seed after wake).")
+print("         exact figures: Dashboard → Billing → Monthly Included Usage.")
+PY
+elif command -v curl >/dev/null 2>&1; then
+  echo "  quota (Hobby workspace, free): 750 instance-hours/month · 5 GB bandwidth/month · ~500 build-min/month"
+  echo "  no RENDER_API_KEY available (checked env + ~/.config/anyjob/render.env) — live metrics unavailable; quotas only."
 else
-  echo "  no RENDER_API_KEY set — showing quotas only. Create the service via the repo blueprint (render.yaml),"
-  echo "  or set RENDER_API_KEY to let this script confirm service status."
+  echo "  curl/python3 not found — cannot query Render API"
 fi
 if command -v curl >/dev/null 2>&1; then
   CODE=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' "$RENDER_HEALTH_URL" 2>/dev/null || true); [ -z "$CODE" ] && CODE=000
-  echo "  health probe $RENDER_HEALTH_URL -> HTTP $CODE (000/404 = not provisioned yet; 200 = live)"
+  echo "  health probe $RENDER_HEALTH_URL -> HTTP $CODE (200 = live; note: probing wakes a spun-down free service for ~15 min ≈ 0.25 instance-hour)"
 fi
+
 
 # =====================================================================
 section "Cloudflare Workers + D1 (API host — free tier, no card)"

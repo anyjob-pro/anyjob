@@ -95,8 +95,13 @@ Live on free-tier infrastructure (Solana Devnet, no paid services, no API keys):
   all three sandbox types, settlement fee split, deadline refund, proof/CSV) and
   `npm run e2e` (full client→contractor lifecycle against a local or deployed API).
 - **Run locally:** `cd services/api && npm install && npm start` → http://127.0.0.1:8787
-  (serves the web UI too). Production here runs under systemd (`anyjob-api` +
-  `anyjob-tunnel` Cloudflare Tunnel); see the deployment handoff in the repo root notes.
+  (serves the web UI too). **Production API runs on Render's free tier**
+  (`https://anyjob-api.onrender.com`, Docker via [`render.yaml`](./render.yaml) /
+  `services/api/Dockerfile`) — nothing runs on the dev server. Free instances spin
+  down after 15 min idle and their filesystem (SQLite demo data) resets on wake;
+  re-seed with `ANYJOB_API_URL=https://anyjob-api.onrender.com/v1 node services/api/scripts/seed-demo.mjs`.
+  A Cloudflare Workers port also exists at `services/api-worker/` (no-card alternative;
+  `unit_test` sandbox unavailable there). Track all free quotas with `./scripts/usage.sh`.
 
 ## Links & Contact
 
