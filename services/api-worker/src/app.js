@@ -296,6 +296,15 @@ export function createHandler(env = {}, storeOverride = null) {
     const method = req.method;
     try {
       if (method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+      if ((path === "/" || path === "/v1") && method === "GET") {
+        return jsonRes(200, {
+          service: "anyjob-api", status: "ok", version: "0.1.0", runtime: "cloudflare-workers",
+          message: "AnyJob REST API (Solana Devnet escrow marketplace). All endpoints live under /v1 — start with /v1/health or the OpenAPI spec.",
+          network: "devnet", escrowMode: config.escrowMode, programId: config.programId,
+          links: { health: "/v1/health", openapi: "/v1/openapi.json", jobs: "/v1/jobs", proof: "/v1/proof", balances: "/v1/balances" },
+          web: "https://anyjob.pro",
+        });
+      }
       if ((path === "/v1/health" || path === "/health") && method === "GET") {
         await sweep();
         const jobs = await allJobs();

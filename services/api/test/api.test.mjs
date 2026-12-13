@@ -39,6 +39,16 @@ test("GET /v1/health reports devnet config", async () => {
   assert.ok(r.json.verifier && r.json.treasury);
 });
 
+test("GET / returns friendly service info (not a bare 404)", async () => {
+  const r = await getJson(ctx.base, "/");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.service, "anyjob-api");
+  assert.equal(r.json.links.health, "/v1/health");
+  const v1 = await getJson(ctx.base, "/v1");
+  assert.equal(v1.status, 200);
+  assert.equal(v1.json.service, "anyjob-api");
+});
+
 test("auth: nonce flow rejects bad signature, accepts signed message; nonce is single-use", async () => {
   const n = await getJson(ctx.base, `/v1/auth/nonce?wallet=${client.publicKey}`);
   assert.equal(n.status, 200);
