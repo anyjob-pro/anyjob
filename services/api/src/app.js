@@ -506,7 +506,7 @@ export async function createApp(config = loadConfig()) {
     }
   }
 
-  function createJob(res, client, body) {
+  function buildJobRecord(client, body) {
     const t = now();
     const title = String(body.title ?? "").trim();
     const description = String(body.description ?? "").trim();
@@ -562,7 +562,48 @@ export async function createApp(config = loadConfig()) {
     };
     saveJob(job);
     addLedger({ walletAddress: client, jobId: id, type: "Deposited", amountBaseUnits: -amountBase, token, note: config.escrowMode === "demo-ledger" ? "locked into PDA vault (demo-ledger)" : "create_escrow pending on-chain confirmation" });
+    return job;
+  }
+
+  function createJob(res, client, body) {
+    const job = buildJobRecord(client, body);
     return sendJson(res, 201, { job: publicJob(job), escrow: { pda: job.escrowPda, vault: job.vaultPda, explorerUrl: job.escrowExplorerUrl, solscanUrl: job.escrowSolscanUrl }, unsignedTx: unsignedCreateEscrowTx(job) });
+  }
+
+  // Seed the demo board when the store is empty (fresh boot / ephemeral FS reset,
+  // e.g. Render free-tier spin-down). No-op once any job exists. Demo-mode only.
+  function seedDemoIfEmpty() {
+    if (!config.demoMode) return false;
+    if (allJobs().length > 0) return false;
+    const seed = generateKeypair();
+    addBalance(seed.publicKey, "USDC", humanToBaseUnits("1000"));
+    addLedger({ walletAddress: seed.publicKey, jobId: null, type: "DemoCredited", amountBaseUnits: humanToBaseUnits("1000"), token: "USDC", note: "devnet demo faucet (auto-seed)" });
+    const exactText = "anyjob-exact-output";
+    const specs = [
+      {
+        title: "Return {answer, score} JSON",
+        description: "Submit a JSON object with answer (string) and score (integer 0-100). Graded by JSON Schema — try a wrong score first to see the sandbox FAIL with logs, then fix it.",
+        token: "USDC", reward: "5.00", deadlineHoursFromNow: 48, tags: ["demo", "json"],
+        verification: { type: "json_schema", schema: { type: "object", required: ["answer", "score"], properties: { answer: { type: "string", minLength: 1 }, score: { type: "integer", minimum: 0, maximum: 100 } }, additionalProperties: false } },
+      },
+      {
+        title: "Submit the exact output string",
+        description: `Submit exactly this text (no trailing newline): ${exactText} — its SHA-256 must match the expected digest. String changes fail the hash check.`,
+        token: "USDC", reward: "3.00", deadlineHoursFromNow: 48, tags: ["demo", "hash"],
+        verification: { type: "sha256", expectedSha256: sha256hex(exactText) },
+      },
+      {
+        title: "Implement add(a, b) in solution.js",
+        description: "Export `add(a, b)` from a file named solution.js (ESM). Hidden node:test suite runs in the sandbox: add(2,3) must equal 5. Submit {\"files\": {\"solution.js\": \"...\"}}.",
+        token: "USDC", reward: "7.50", deadlineHoursFromNow: 48, tags: ["demo", "code"],
+        verification: {
+          type: "unit_test", testCommand: "node --test",
+          testFiles: { "solution.test.js": "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { add } from \"./solution.js\";\ntest(\"add(2,3)=5\", () => assert.equal(add(2, 3), 5));\ntest(\"add(-1,1)=0\", () => assert.equal(add(-1, 1), 0));\n" },
+        },
+      },
+    ];
+    for (const spec of specs) buildJobRecord(seed.publicKey, spec);
+    return true;
   }
 
   const server = createServer((req, res) => {
@@ -575,6 +616,7 @@ export async function createApp(config = loadConfig()) {
   let timer = null;
   return {
     server, config, store,
+    seedDemoIfEmpty,
     sweep: () => sweep(),
     startSweeper(intervalMs = 1000) { timer = setInterval(() => { try { sweep(); } catch (e) { console.error("sweep", e); } }, intervalMs); timer.unref?.(); return timer; },
     stopSweeper() { if (timer) clearInterval(timer); },

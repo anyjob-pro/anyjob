@@ -263,6 +263,19 @@ test("job board filters + 404 + openapi", async () => {
   assert.ok(spec.json.paths["/jobs/{id}/claim"]);
 });
 
+test("seedDemoIfEmpty: fresh store gets 3 demo jobs once, then no-ops", async () => {
+  const fresh = await startTestApp();
+  try {
+    assert.equal(fresh.app.seedDemoIfEmpty(), true);
+    const jobs = await getJson(fresh.base, "/v1/jobs?status=OPEN");
+    assert.equal(jobs.json.total, 3);
+    assert.ok(jobs.json.jobs.some((j) => j.title.includes("add(a, b)")));
+    assert.equal(fresh.app.seedDemoIfEmpty(), false);
+    const again = await getJson(fresh.base, "/v1/jobs");
+    assert.equal(again.json.total, 3);
+  } finally { await fresh.close(); }
+});
+
 test("validation: bad token, past deadline, bad verification spec rejected", async () => {
   assert.equal((await authed(ctx.base, client, "POST", "/v1/jobs", jobBody({ token: "BTC" }))).status, 400);
   assert.equal((await authed(ctx.base, client, "POST", "/v1/jobs", jobBody({ deadlineMsFromNow: -1000 }))).status, 400);
