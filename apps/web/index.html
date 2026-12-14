@@ -8,6 +8,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310B981'/%3E%3Cpath d='M9 21l4-9 3 6 3-6 4 9' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="styles.css" />
 <script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@solana/web3.js@1.98.0/lib/index.iife.js"></script>
 </head>
 <body>
 <header class="topbar">
@@ -122,6 +123,7 @@
       <div class="row">
         <button id="wsSubmit" class="btn primary">Submit for verification</button>
         <button id="wsRelease" class="btn">Release job early</button>
+        <button id="wsFund" class="btn hidden">💸 Fund escrow on-chain</button>
         <button id="wsExample" class="btn ghost">Fill example</button>
       </div>
       <pre id="wsResult" class="result hidden"></pre>

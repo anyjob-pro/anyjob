@@ -92,13 +92,14 @@ export async function createApp(config = loadConfig()) {
   const saveJob = (job) => { job.updatedAt = iso(now()); store.set(`job:${job.id}`, job); };
   const allJobs = () => store.list("job:");
   function nextSeq() { const k = "seq:ledger"; const v = (store.get(k)?.v ?? 0) + 1; store.set(k, { v }); return v; }
-  function addLedger({ walletAddress, jobId, type, amountBaseUnits, token, counterparty = null, note = "" }) {
+  function addLedger({ walletAddress, jobId, type, amountBaseUnits, token, counterparty = null, note = "", txSignature = null }) {
     const id = randomUUID();
     const entry = {
       id, seq: nextSeq(), wallet: walletAddress, jobId: jobId ?? null, type,
       amountBaseUnits: String(amountBaseUnits), amountHuman: baseUnitsToHuman(amountBaseUnits),
       token, counterparty, note, at: iso(now()), atMs: now(),
       escrowPda: jobId ? (getJob(jobId)?.escrowPda ?? null) : null,
+      txSignature, solscanTxUrl: txSignature ? solscanTxUrl(txSignature) : null,
       solscanUrl: null, explorerUrl: null,
     };
     if (entry.escrowPda) { entry.solscanUrl = solscanAddressUrl(entry.escrowPda); entry.explorerUrl = explorerAddressUrl(entry.escrowPda); }
@@ -154,20 +155,98 @@ export async function createApp(config = loadConfig()) {
     }
   }
 
-  function settleJob(job, submission) {
+  async function settleJob(job, submission) {
     const amount = BigInt(job.amountBaseUnits);
     const fee = (amount * BigInt(job.feeBps)) / 10000n;
     const payout = amount - fee;
+    let txSignature = null;
+    if (config.escrowMode === "onchain") {
+      // Real settlement: verifier submits settle_pass on-chain BEFORE we mark settled.
+      const submitted = await submitOnchainIx(job, "settle_pass");
+      txSignature = submitted.txSignature;
+    }
     job.status = "SETTLED"; job.settledAt = iso(now());
-    job.result = { pass: true, submissionId: submission?.id ?? null, payoutBaseUnits: payout.toString(), payoutHuman: baseUnitsToHuman(payout), feeBaseUnits: fee.toString(), feeHuman: baseUnitsToHuman(fee) };
+    job.result = { pass: true, submissionId: submission?.id ?? null, payoutBaseUnits: payout.toString(), payoutHuman: baseUnitsToHuman(payout), feeBaseUnits: fee.toString(), feeHuman: baseUnitsToHuman(fee), ...(txSignature ? { txSignature, solscanTxUrl: solscanTxUrl(txSignature) } : {}) };
     if (config.escrowMode === "demo-ledger") {
       addBalance(job.contractor, job.token, payout);
       if (fee > 0n) addBalance(config.treasuryAddress, job.token, fee);
     }
-    addLedger({ walletAddress: job.contractor, jobId: job.id, type: "Settled", amountBaseUnits: payout, token: job.token, counterparty: job.client, note: "verification PASS" });
-    if (fee > 0n) addLedger({ walletAddress: config.treasuryAddress, jobId: job.id, type: "FeeReceived", amountBaseUnits: fee, token: job.token, counterparty: job.client, note: `${job.feeBps} bps protocol fee` });
+    addLedger({ walletAddress: job.contractor, jobId: job.id, type: "Settled", amountBaseUnits: payout, token: job.token, counterparty: job.client, note: "verification PASS", txSignature });
+    if (fee > 0n) addLedger({ walletAddress: config.treasuryAddress, jobId: job.id, type: "FeeReceived", amountBaseUnits: fee, token: job.token, counterparty: job.client, note: `${job.feeBps} bps protocol fee`, txSignature });
     saveJob(job);
     return job.result;
+  }
+
+  function unsignedRefundTx(job) {
+    const tokenMint = config.tokenMints[job.token];
+    return {
+      programId: config.programId, instruction: "refund_expired", escrowMode: config.escrowMode,
+      dataHex: encodeSimpleIxData("refund_expired").toString("hex"),
+      accounts: [
+        { pubkey: job.escrowPda, signer: false, writable: true, name: "escrow" },
+        { pubkey: job.vaultPda, signer: false, writable: true, name: "vault" },
+        { pubkey: tokenMint, signer: false, writable: false, name: "token_mint" },
+        { pubkey: job.client, signer: false, writable: true, name: "client" },
+        { pubkey: getAssociatedTokenAddress(job.client, tokenMint).address, signer: false, writable: true, name: "client_token_account" },
+        { pubkey: config.verifierAddress, signer: true, writable: true, name: "caller" },
+        { pubkey: TOKEN_PROGRAM_ID, signer: false, writable: false, name: "token_program" },
+        { pubkey: ASSOCIATED_TOKEN_PROGRAM_ID, signer: false, writable: false, name: "associated_token_program" },
+        { pubkey: SYSTEM_PROGRAM_ID, signer: false, writable: false, name: "system_program" },
+      ],
+      note: "Permissionless refund_expired (caller acts as crank signer and pays ATA rent if needed).",
+    };
+  }
+
+  async function rpcJson(method, params) {
+    const fetcher = config.rpcFetch || fetch;
+    const res = await fetcher(config.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const j = await res.json();
+    if (j.error) throw err(502, "RPC_ERROR", j.error.message || JSON.stringify(j.error));
+    return j.result;
+  }
+
+  async function verifyEscrowFunding(job, txSignature) {
+    const tx = await rpcJson("getTransaction", [txSignature, { encoding: "json", maxSupportedTransactionVersion: 0 }]);
+    if (!tx) throw err(400, "TX_NOT_FOUND", "transaction not found on-chain (yet?) — retry in a few seconds");
+    if (tx.meta?.err) throw err(400, "TX_FAILED", "create_escrow transaction failed on-chain");
+    const keys = (tx.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === "string" ? k : k.pubkey));
+    const loaded = tx.meta?.loadedAddresses ?? {};
+    const allKeys = [...keys, ...(loaded.writable ?? []), ...(loaded.readonly ?? [])];
+    if (!allKeys.includes(job.escrowPda)) throw err(400, "TX_MISMATCH", "transaction does not involve this job's escrow PDA");
+    const bal = await rpcJson("getTokenAccountBalance", [job.vaultPda]);
+    if (!bal?.value || bal.value.amount !== job.amountBaseUnits) {
+      throw err(400, "VAULT_BALANCE_MISMATCH", `vault balance ${bal?.value?.amount ?? "?"} != expected ${job.amountBaseUnits}`);
+    }
+    return true;
+  }
+
+  // Submit settle_pass / refund_expired as the verifier keypair (onchain mode).
+  // config.onchainSubmit(job, kind) may be injected by tests to stub submission.
+  async function submitOnchainIx(job, kind) {
+    if (typeof config.onchainSubmit === "function") return config.onchainSubmit(job, kind);
+    const secret = verifierKp.secretKey ? Uint8Array.from(verifierKp.secretKey) : null;
+    if (!secret) throw err(500, "NO_VERIFIER_KEY", "verifier signing key not configured (set ANYJOB_VERIFIER_PRIVATE_KEY)");
+    const unsigned = kind === "settle_pass" ? unsignedSettleTx(job) : unsignedRefundTx(job);
+    const { Connection, Keypair, Transaction, TransactionInstruction, PublicKey } = await import("@solana/web3.js");
+    const signer = Keypair.fromSecretKey(secret);
+    if (signer.publicKey.toBase58() !== config.verifierAddress) {
+      throw err(500, "VERIFIER_KEY_MISMATCH", `verifier keypair ${signer.publicKey.toBase58()} != configured verifier ${config.verifierAddress}`);
+    }
+    const conn = new Connection(config.rpcUrl, "confirmed");
+    const ix = new TransactionInstruction({
+      programId: new PublicKey(unsigned.programId),
+      keys: unsigned.accounts.map((a) => ({ pubkey: new PublicKey(a.pubkey), isSigner: !!a.signer, isWritable: !!a.writable })),
+      data: Buffer.from(unsigned.dataHex, "hex"),
+    });
+    const tx = new Transaction();
+    tx.feePayer = signer.publicKey;
+    const bh = await conn.getLatestBlockhash();
+    tx.recentBlockhash = bh.blockhash;
+    tx.add(ix);
+    tx.sign(signer);
+    const sig = await conn.sendRawTransaction(tx.serialize(), { maxRetries: 3 });
+    await conn.confirmTransaction({ signature: sig, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight }, "confirmed");
+    return { txSignature: sig };
   }
 
   function unsignedCreateEscrowTx(job) {
@@ -350,7 +429,7 @@ export async function createApp(config = loadConfig()) {
         return createJob(res, client, body);
       }
 
-      const m = path.match(/^\/v1\/jobs\/([^/]+)(?:\/(claim|submit|release|refund-tx|result))?$/);
+      const m = path.match(/^\/v1\/jobs\/([^/]+)(?:\/(claim|submit|release|refund-tx|result|escrow-tx|fund-tx))?$/);
       if (m) {
         const [, id, action] = m;
         let job = getJob(id);
@@ -358,6 +437,22 @@ export async function createApp(config = loadConfig()) {
         sweep(job); job = getJob(id);
 
         if (!action && method === "GET") return sendJson(res, 200, { job: publicJob(job) });
+
+        if (action === "fund-tx" && method === "GET") {
+          return sendJson(res, 200, { jobId: job.id, escrowFunded: !!job.escrowFunded, unsignedTx: unsignedCreateEscrowTx(job) });
+        }
+
+        if (action === "escrow-tx" && method === "POST") {
+          const client = authenticate(req);
+          const body = await readBody(req);
+          if (job.client !== client) throw err(403, "NOT_CLIENT", "only the job client can confirm escrow funding");
+          const txSignature = String(body.txSignature ?? "");
+          if (!txSignature) throw err(400, "MISSING_TX", "body.txSignature is required");
+          if (config.escrowMode === "onchain") await verifyEscrowFunding(job, txSignature);
+          job.escrowFunded = true; job.fundedTxSignature = txSignature; job.fundedAt = iso(now());
+          saveJob(job);
+          return sendJson(res, 200, { funded: true, txSignature, solscanTxUrl: solscanTxUrl(txSignature), job: publicJob(job) });
+        }
 
         if (action === "result" && method === "GET") {
           const last = (job.submissions ?? []).at(-1) ?? null;
@@ -369,6 +464,7 @@ export async function createApp(config = loadConfig()) {
           const contractor = authenticate(req);
           sweep(job); job = getJob(id);
           if (job.status === "SETTLED" || job.status === "REFUNDED") throw err(409, "JOB_CLOSED", `job is ${job.status}`);
+          if (config.escrowMode === "onchain" && !job.escrowFunded) throw err(409, "ESCROW_NOT_FUNDED", "escrow is not funded on-chain yet — client must send create_escrow and confirm via POST /v1/jobs/:id/escrow-tx");
           if (Date.parse(job.deadline) <= now()) throw err(409, "DEADLINE_PASSED", "job deadline has passed");
           if (job.client === contractor) throw err(409, "SELF_CLAIM", "client cannot claim their own job");
           if (job.status === "CLAIMED" && job.contractor) {
@@ -412,14 +508,16 @@ export async function createApp(config = loadConfig()) {
             };
             const j = getJob(id);
             j.submissions = [...(j.submissions ?? []), submission];
-            let settled = null;
-            if (result.pass) settled = settleJob(j, submission);
-            else saveJob(j);
+            let settled = null, settlementError = null;
+            if (result.pass) {
+              try { settled = await settleJob(j, submission); }
+              catch (e) { settlementError = e.message; saveJob(j); }
+            } else saveJob(j);
             return sendJson(res, 200, {
               pass: result.pass, jobStatus: (settled ? "SETTLED" : "CLAIMED"),
               checks: result.checks, logs: result.logs, durationMs: result.durationMs,
-              submission, settlement: settled, job: publicJob(getJob(id)),
-              ...(settled && config.escrowMode === "onchain" ? { unsignedTx: unsignedSettleTx(getJob(id)) } : {}),
+              submission, settlement: settled, ...(settlementError ? { settlementError, note: "Verification PASSED but on-chain settlement failed — job remains CLAIMED; resubmit to retry settlement." } : {}),
+              job: publicJob(getJob(id)),
             });
           });
         }
@@ -431,7 +529,19 @@ export async function createApp(config = loadConfig()) {
           if (job.status === "SETTLED") throw err(409, "ALREADY_SETTLED", "job already settled");
           if (job.status === "REFUNDED") return sendJson(res, 200, { refunded: true, alreadyRefunded: true, job: publicJob(job) });
           if (Date.parse(job.deadline) > now()) throw err(409, "NOT_EXPIRED", `job deadline ${job.deadline} not reached yet`);
-          if (config.escrowMode !== "demo-ledger") job.status = "EXPIRED";
+          if (config.escrowMode === "onchain") {
+            if (!job.escrowFunded) throw err(409, "ESCROW_NOT_FUNDED", "escrow was never funded on-chain; nothing to refund");
+            let submitted;
+            try { submitted = await submitOnchainIx(job, "refund_expired"); }
+            catch (e) {
+              job.status = "EXPIRED"; saveJob(job);
+              return sendJson(res, 502, { error: { code: "REFUND_SUBMIT_FAILED", message: e.message }, unsignedTx: unsignedRefundTx(job), job: publicJob(job) });
+            }
+            refundJob(job, "deadline_passed_via_refund_tx");
+            const refreshed = getJob(id);
+            refreshed.refundTxSignature = submitted.txSignature; saveJob(refreshed);
+            return sendJson(res, 200, { refunded: true, txSignature: submitted.txSignature, solscanTxUrl: solscanTxUrl(submitted.txSignature), job: publicJob(refreshed), unsignedTx: unsignedRefundTx(refreshed) });
+          }
           refundJob(job, "deadline_passed_via_refund_tx");
           return sendJson(res, 200, { refunded: true, job: publicJob(getJob(id)), unsignedTx: { programId: config.programId, instruction: "refund_expired", dataHex: encodeSimpleIxData("refund_expired").toString("hex"), escrow: getJob(id).escrowPda } });
         }
@@ -556,6 +666,7 @@ export async function createApp(config = loadConfig()) {
       jobIdB58: bs58encode(jobIdBytes), specHash,
       escrowPda: escrow.address, escrowBump: escrow.bump, vaultPda: vault.address, vaultBump: vault.bump,
       tokenMint: config.tokenMints[token],
+      escrowFunded: config.escrowMode !== "onchain", fundedTxSignature: null, fundedAt: null,
       escrowExplorerUrl: explorerAddressUrl(escrow.address), escrowSolscanUrl: solscanAddressUrl(escrow.address),
       vaultExplorerUrl: explorerAddressUrl(vault.address),
       tags: Array.isArray(body.tags) ? body.tags.map(String) : [], submissions: [],
@@ -573,7 +684,9 @@ export async function createApp(config = loadConfig()) {
   // Seed the demo board when the store is empty (fresh boot / ephemeral FS reset,
   // e.g. Render free-tier spin-down). No-op once any job exists. Demo-mode only.
   function seedDemoIfEmpty() {
-    if (!config.demoMode) return false;
+    // Demo-ledger only: in onchain mode jobs must be funded by real client txs,
+    // so the board intentionally starts empty.
+    if (!config.demoMode || config.escrowMode === "onchain") return false;
     if (allJobs().length > 0) return false;
     const seed = generateKeypair();
     addBalance(seed.publicKey, "USDC", humanToBaseUnits("1000"));

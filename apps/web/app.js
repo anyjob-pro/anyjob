@@ -68,11 +68,12 @@ async function connectExtension() {
       const pub = resp?.publicKey || prov.publicKey;
       if (!pub) continue;
       wallet = {
-        address: pub.toString(), kind: p.name,
+        address: pub.toString(), kind: p.name, provider: prov,
         sign: async (bytes) => {
           const out = await prov.signMessage(bytes, "utf8");
           return out?.signature || out;
         },
+        signTransaction: prov.signTransaction ? (tx) => prov.signTransaction(tx) : null,
       };
       localStorage.setItem("anyjob_wallet_kind", "extension");
       onWalletChanged();
@@ -96,7 +97,11 @@ async function demoWallet() {
       localStorage.setItem("anyjob_demo_pkcs8", b64(pkcs8));
     }
     const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
-    return { address: bs58enc(pubRaw), sign: async (bytes) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keyPair.privateKey, bytes)), kind: "Demo wallet" };
+    return {
+      address: bs58enc(pubRaw), kind: "Demo wallet", keyPair,
+      sign: async (bytes) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keyPair.privateKey, bytes)),
+      signTxMessage: async (bytes) => new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, keyPair.privateKey, bytes)),
+    };
   } catch (e) {
     toast("This browser lacks Ed25519 WebCrypto (try Chrome/Edge/Firefox) — or connect Phantom/Solflare/Backpack.", true);
     return null;
@@ -133,6 +138,39 @@ async function authed(path, { method = "POST", body } = {}) {
     headers: { "content-type": "application/json", "x-wallet-address": w.address, "x-signature": signature, "x-nonce": nonce },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+}
+
+// On-chain escrow funding: build the create_escrow transaction from the API's
+// unsigned payload, sign with the connected wallet, send to Devnet, then
+// confirm with the API (which verifies vault balance on-chain).
+const DEVNET_RPC = "https://api.devnet.solana.com";
+const hexToBytes = (hex) => Uint8Array.from({ length: hex.length / 2 }, (_, i) => parseInt(hex.substr(i * 2, 2), 16));
+async function sendCreateEscrow(unsignedTx) {
+  const W = window.solanaWeb3;
+  if (!W) throw new Error("Solana web3 library failed to load (CDN unreachable). Fund via MCP/agent instead — the unsigned transaction is shown in the result.");
+  if (!wallet) throw new Error("Connect a wallet first");
+  const conn = new W.Connection(DEVNET_RPC, "confirmed");
+  const ix = new W.TransactionInstruction({
+    programId: new W.PublicKey(unsignedTx.programId),
+    keys: unsignedTx.accounts.map((a) => ({ pubkey: new W.PublicKey(a.pubkey), isSigner: !!a.signer, isWritable: !!a.writable })),
+    data: hexToBytes(unsignedTx.dataHex),
+  });
+  const tx = new W.Transaction();
+  tx.feePayer = new W.PublicKey(wallet.address);
+  tx.recentBlockhash = (await conn.getLatestBlockhash()).blockhash;
+  tx.add(ix);
+  let signed;
+  if (wallet.signTransaction) signed = await wallet.signTransaction(tx);
+  else if (wallet.signTxMessage) { tx.addSignature(new W.PublicKey(wallet.address), await wallet.signTxMessage(tx.serializeMessage())); signed = tx; }
+  else throw new Error("Connected wallet cannot sign transactions — use Phantom/Solflare/Backpack or the demo wallet.");
+  const sig = await conn.sendRawTransaction(signed.serialize());
+  await conn.confirmTransaction(sig, "confirmed").catch(() => {});
+  return sig;
+}
+async function fundEscrow(jobId, unsignedTx) {
+  const sig = await sendCreateEscrow(unsignedTx);
+  const r = await authed(`/jobs/${jobId}/escrow-tx`, { body: { txSignature: sig } });
+  return { sig, job: r.job };
 }
 
 async function refreshBalance() {
@@ -198,8 +236,9 @@ async function loadBoard() {
         <p class="hint">Deadline <span class="countdown" data-deadline="${Date.parse(j.deadline)}"></span> · ${esc(new Date(j.deadline).toISOString().slice(0, 16).replace("T", " "))} UTC</p>
         <p class="hint">Lock window ${j.lockDurationSec}s · fee ${(j.feeBps / 100).toFixed(2)}% on PASS</p>
         <p class="hint">Escrow <a href="${esc(j.escrowSolscanUrl)}" target="_blank" rel="noopener">${esc(j.escrowPda.slice(0, 8))}…${esc(j.escrowPda.slice(-6))}</a>
-        · <a href="${esc(j.escrowExplorerUrl)}" target="_blank" rel="noopener">Explorer</a></p>
-        <button class="btn primary claim-btn" data-id="${j.id}" ${j.status !== "OPEN" ? "disabled" : ""}>Claim job</button>`;
+        · <a href="${esc(j.escrowExplorerUrl)}" target="_blank" rel="noopener">Explorer</a>
+        ${j.escrowFunded === false ? '· <span class="badge claimed">⏳ funding pending</span>' : ""}</p>
+        <button class="btn primary claim-btn" data-id="${j.id}" ${j.status !== "OPEN" || j.escrowFunded === false ? "disabled" : ""}>Claim job</button>`;
       grid.appendChild(card);
     }
     $$(".claim-btn", grid).forEach((b) => b.addEventListener("click", async () => {
@@ -279,8 +318,20 @@ $("#postForm").addEventListener("submit", async (e) => {
         r = await authed("/jobs", { body });
       } else throw err;
     }
-    showPostResult(r, true);
-    toast(`Job posted ✓ Escrow ${r.escrow.pda.slice(0, 8)}… locked ${body.reward} ${body.token}`);
+    if (r.unsignedTx?.escrowMode === "onchain") {
+      showPostResult(r, true);
+      toast("Job created — sending create_escrow transaction on-chain…");
+      try {
+        const { sig } = await fundEscrow(r.job.id, r.unsignedTx);
+        toast(`Escrow funded on Devnet ✓ Tx ${sig.slice(0, 8)}… — see Solscan link in the result`);
+        showPostResult({ ...r, fundedTxSignature: sig, solscanTx: `https://solscan.io/tx/${sig}?cluster=devnet` }, true);
+      } catch (e) {
+        toast(`Job created but on-chain funding failed: ${e.message}. Use “Fund escrow on-chain” in the Workspace to retry.`, true);
+      }
+    } else {
+      showPostResult(r, true);
+      toast(`Job posted ✓ Escrow ${r.escrow.pda.slice(0, 8)}… locked ${body.reward} ${body.token}`);
+    }
     await refreshBalance();
     setTimeout(() => showScreen("board"), 800);
   }).catch(() => {});
@@ -321,6 +372,8 @@ async function showWorkspaceJob(id) {
     j.verification?.type === "unit_test" ? 'JSON: {"files": {"solution.js": "..."}} — hidden tests are added by the sandbox.' :
     "Anything (no automated checks).";
   $("#wsSubmit").disabled = !(j.status === "CLAIMED" && wallet && j.contractor === wallet.address);
+  const showFund = wallet && j.client === wallet.address && j.escrowFunded === false;
+  $("#wsFund").classList.toggle("hidden", !showFund);
   renderHistory(j);
 }
 function renderHistory(j) {
@@ -353,6 +406,16 @@ $("#wsSubmit").addEventListener("click", async () => {
     toast(r.pass ? `PASS — settled: ${r.settlement?.payoutHuman} ${wsCurrent.token} paid to contractor` : "FAIL — see logs, fix and resubmit while your lock lasts", !r.pass);
     await showWorkspaceJob(wsCurrent.id);
     await refreshBalance();
+  }).catch(() => {});
+});
+
+$("#wsFund").addEventListener("click", async () => {
+  await guard(async () => {
+    toast("Fetching funding transaction…");
+    const ft = await api(`/jobs/${wsCurrent.id}/fund-tx`);
+    const { sig } = await fundEscrow(wsCurrent.id, ft.unsignedTx);
+    toast(`Escrow funded on Devnet ✓ ${sig.slice(0, 8)}…`);
+    await showWorkspaceJob(wsCurrent.id);
   }).catch(() => {});
 });
 

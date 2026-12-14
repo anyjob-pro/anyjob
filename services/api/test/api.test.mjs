@@ -282,3 +282,54 @@ test("validation: bad token, past deadline, bad verification spec rejected", asy
   assert.equal((await authed(ctx.base, client, "POST", "/v1/jobs", jobBody({ verification: { type: "sha256" } }))).status, 400);
   assert.equal((await authed(ctx.base, client, "POST", "/v1/jobs", jobBody({ reward: "0" }))).status, 400);
 });
+
+test("onchain mode: no auto-seed, claim gated on verified funding, settle submits tx", async () => {
+  const oc = await startTestApp({ ESCROW_MODE: "onchain" });
+  try {
+    assert.equal(oc.app.seedDemoIfEmpty(), false, "no fake seed jobs in onchain mode");
+    const c = makeWallet(), w = makeWallet();
+    const holder = { escrowPda: null, amount: null, settleKinds: [] };
+    oc.app.config.rpcFetch = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const result = body.method === "getTransaction"
+        ? { meta: { err: null, loadedAddresses: { writable: [], readonly: [] } }, transaction: { message: { accountKeys: [holder.escrowPda] } } }
+        : body.method === "getTokenAccountBalance"
+          ? { value: { amount: holder.amount } }
+          : null;
+      return { json: async () => ({ jsonrpc: "2.0", id: 1, result }) };
+    };
+    oc.app.config.onchainSubmit = async (_job, kind) => { holder.settleKinds.push(kind); return { txSignature: "StubbedSettleSig111" }; };
+
+    const created = await authed(oc.base, c, "POST", "/v1/jobs", jobBody({ title: "Onchain job" }));
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.json.job.escrowFunded, false);
+    holder.escrowPda = created.json.job.escrowPda;
+    holder.amount = created.json.job.amountBaseUnits;
+    const jobId = created.json.job.id;
+
+    const blocked = await authed(oc.base, w, "POST", `/v1/jobs/${jobId}/claim`, {});
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.json.error.code, "ESCROW_NOT_FUNDED");
+
+    const wrongClient = await authed(oc.base, w, "POST", `/v1/jobs/${jobId}/escrow-tx`, { txSignature: "sig123" });
+    assert.equal(wrongClient.status, 403);
+
+    const funded = await authed(oc.base, c, "POST", `/v1/jobs/${jobId}/escrow-tx`, { txSignature: "sig123" });
+    assert.equal(funded.status, 200, funded.text);
+    assert.equal(funded.json.funded, true);
+    assert.equal(funded.json.job.escrowFunded, true);
+
+    const claim = await authed(oc.base, w, "POST", `/v1/jobs/${jobId}/claim`, {});
+    assert.equal(claim.status, 200, claim.text);
+
+    const pass = await authed(oc.base, w, "POST", `/v1/jobs/${jobId}/submit`, { deliverable: { answer: "ok", score: 10 } });
+    assert.equal(pass.json.pass, true, pass.text);
+    assert.equal(pass.json.jobStatus, "SETTLED");
+    assert.equal(pass.json.settlement.txSignature, "StubbedSettleSig111");
+    assert.deepEqual(holder.settleKinds, ["settle_pass"]);
+
+    // fund-tx returns the unsigned create_escrow payload for (re)funding from web/agents
+    const ft = await getJson(oc.base, `/v1/jobs/${jobId}/fund-tx`);
+    assert.equal(ft.json.unsignedTx.instruction, "create_escrow");
+  } finally { await oc.close(); }
+});

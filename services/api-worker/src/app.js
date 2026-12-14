@@ -117,7 +117,53 @@ export function createHandler(env = {}, storeOverride = null) {
       if (changed) await saveJob(job);
     }
   }
+  async function unsignedRefundTx(job) {
+    const tokenMint = config.tokenMints[job.token];
+    return {
+      programId: config.programId, instruction: "refund_expired", escrowMode: config.escrowMode,
+      dataHex: toHex(await encodeSimpleIxData("refund_expired")),
+      accounts: [
+        { pubkey: job.escrowPda, signer: false, writable: true, name: "escrow" },
+        { pubkey: job.vaultPda, signer: false, writable: true, name: "vault" },
+        { pubkey: tokenMint, signer: false, writable: false, name: "token_mint" },
+        { pubkey: job.client, signer: false, writable: true, name: "client" },
+        { pubkey: (await getAssociatedTokenAddress(job.client, tokenMint)).address, signer: false, writable: true, name: "client_token_account" },
+        { pubkey: config.verifierAddress, signer: true, writable: true, name: "caller" },
+        { pubkey: TOKEN_PROGRAM_ID, signer: false, writable: false, name: "token_program" },
+        { pubkey: ASSOCIATED_TOKEN_PROGRAM_ID, signer: false, writable: false, name: "associated_token_program" },
+        { pubkey: SYSTEM_PROGRAM_ID, signer: false, writable: false, name: "system_program" },
+      ],
+      note: "Permissionless refund_expired (caller acts as crank signer).",
+    };
+  }
+
+  async function rpcJson(method, params) {
+    const fetcher = config.rpcFetch || fetch;
+    const res = await fetcher(config.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const j = await res.json();
+    if (j.error) throw err(502, "RPC_ERROR", j.error.message || JSON.stringify(j.error));
+    return j.result;
+  }
+  async function verifyEscrowFunding(job, txSignature) {
+    const tx = await rpcJson("getTransaction", [txSignature, { encoding: "json", maxSupportedTransactionVersion: 0 }]);
+    if (!tx) throw err(400, "TX_NOT_FOUND", "transaction not found on-chain (yet?) — retry in a few seconds");
+    if (tx.meta?.err) throw err(400, "TX_FAILED", "create_escrow transaction failed on-chain");
+    const keys = (tx.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === "string" ? k : k.pubkey));
+    const loaded = tx.meta?.loadedAddresses ?? {};
+    const allKeys = [...keys, ...(loaded.writable ?? []), ...(loaded.readonly ?? [])];
+    if (!allKeys.includes(job.escrowPda)) throw err(400, "TX_MISMATCH", "transaction does not involve this job's escrow PDA");
+    const bal = await rpcJson("getTokenAccountBalance", [job.vaultPda]);
+    if (!bal?.value || bal.value.amount !== job.amountBaseUnits) {
+      throw err(400, "VAULT_BALANCE_MISMATCH", `vault balance ${bal?.value?.amount ?? "?"} != expected ${job.amountBaseUnits}`);
+    }
+    return true;
+  }
+
   async function settleJob(job, submission) {
+    if (config.escrowMode === "onchain") {
+      // Workers build has no signing key/subprocess: refuse to fake settlement.
+      throw err(501, "ONCHAIN_SUBMIT_UNSUPPORTED", "on-chain settle_pass submission is not supported in the Workers build — use the Node API deployment for onchain mode");
+    }
     const amount = BigInt(job.amountBaseUnits);
     const fee = (amount * BigInt(job.feeBps)) / 10000n;
     const payout = amount - fee;
@@ -281,6 +327,7 @@ export function createHandler(env = {}, storeOverride = null) {
       jobIdB58: bs58encode(jobIdBytes), specHash,
       escrowPda: escrow.address, escrowBump: escrow.bump, vaultPda: vault.address, vaultBump: vault.bump,
       tokenMint: config.tokenMints[token],
+      escrowFunded: config.escrowMode !== "onchain", fundedTxSignature: null, fundedAt: null,
       escrowExplorerUrl: explorerAddressUrl(escrow.address), escrowSolscanUrl: solscanAddressUrl(escrow.address),
       vaultExplorerUrl: explorerAddressUrl(vault.address),
       tags: Array.isArray(body.tags) ? body.tags.map(String) : [], submissions: [],
@@ -348,13 +395,27 @@ export function createHandler(env = {}, storeOverride = null) {
         const body = await readBody(req);
         return await createJob(client, body);
       }
-      const m = path.match(/^\/v1\/jobs\/([^/]+)(?:\/(claim|submit|release|refund-tx|result))?$/);
+      const m = path.match(/^\/v1\/jobs\/([^/]+)(?:\/(claim|submit|release|refund-tx|result|escrow-tx|fund-tx))?$/);
       if (m) {
         const [, id, action] = m;
         let job = await getJob(id);
         if (!job) throw err(404, "JOB_NOT_FOUND", `job ${id} not found`);
         await sweep(job); job = await getJob(id);
         if (!action && method === "GET") return jsonRes(200, { job: publicJob(job) });
+        if (action === "fund-tx" && method === "GET") {
+          return jsonRes(200, { jobId: job.id, escrowFunded: !!job.escrowFunded, unsignedTx: await unsignedCreateEscrowTx(job) });
+        }
+        if (action === "escrow-tx" && method === "POST") {
+          const client = await authenticate(req);
+          const body = await readBody(req);
+          if (job.client !== client) throw err(403, "NOT_CLIENT", "only the job client can confirm escrow funding");
+          const txSignature = String(body.txSignature ?? "");
+          if (!txSignature) throw err(400, "MISSING_TX", "body.txSignature is required");
+          if (config.escrowMode === "onchain") await verifyEscrowFunding(job, txSignature);
+          job.escrowFunded = true; job.fundedTxSignature = txSignature; job.fundedAt = iso(now());
+          await saveJob(job);
+          return jsonRes(200, { funded: true, txSignature, job: publicJob(job) });
+        }
         if (action === "result" && method === "GET") {
           const last = (job.submissions ?? []).at(-1) ?? null;
           return jsonRes(200, { jobId: job.id, status: job.status, result: job.result ?? (last ? { pass: last.pass, submissionId: last.id } : null), lastSubmission: last, submissions: job.submissions ?? [] });
@@ -364,6 +425,7 @@ export function createHandler(env = {}, storeOverride = null) {
           const contractor = await authenticate(req);
           await sweep(job); job = await getJob(id);
           if (job.status === "SETTLED" || job.status === "REFUNDED") throw err(409, "JOB_CLOSED", `job is ${job.status}`);
+          if (config.escrowMode === "onchain" && !job.escrowFunded) throw err(409, "ESCROW_NOT_FUNDED", "escrow is not funded on-chain yet — client must send create_escrow and confirm via POST /v1/jobs/:id/escrow-tx");
           if (Date.parse(job.deadline) <= now()) throw err(409, "DEADLINE_PASSED", "job deadline has passed");
           if (job.client === contractor) throw err(409, "SELF_CLAIM", "client cannot claim their own job");
           if (job.status === "CLAIMED" && job.contractor) {
@@ -404,12 +466,16 @@ export function createHandler(env = {}, storeOverride = null) {
             };
             const j = await getJob(id);
             j.submissions = [...(j.submissions ?? []), submission];
-            let settled = null;
-            if (result.pass) settled = await settleJob(j, submission); else await saveJob(j);
+            let settled = null, settlementError = null;
+            if (result.pass) {
+              try { settled = await settleJob(j, submission); }
+              catch (e) { settlementError = e.message; await saveJob(j); }
+            } else await saveJob(j);
             return jsonRes(200, {
               pass: result.pass, jobStatus: (settled ? "SETTLED" : "CLAIMED"),
               checks: result.checks, logs: result.logs, durationMs: result.durationMs,
-              submission, settlement: settled, job: publicJob(await getJob(id)),
+              submission, settlement: settled, ...(settlementError ? { settlementError } : {}),
+              job: publicJob(await getJob(id)),
               ...(result.sandboxUnavailable ? { sandboxUnavailable: true } : {}),
             });
           });
@@ -420,6 +486,9 @@ export function createHandler(env = {}, storeOverride = null) {
           if (job.status === "SETTLED") throw err(409, "ALREADY_SETTLED", "job already settled");
           if (job.status === "REFUNDED") return jsonRes(200, { refunded: true, alreadyRefunded: true, job: publicJob(job) });
           if (Date.parse(job.deadline) > now()) throw err(409, "NOT_EXPIRED", `job deadline ${job.deadline} not reached yet`);
+          if (config.escrowMode === "onchain") {
+            return jsonRes(501, { error: { code: "ONCHAIN_SUBMIT_UNSUPPORTED", message: "on-chain refund submission is not supported in the Workers build — submit unsignedTx with any funded wallet (permissionless)" }, unsignedTx: await unsignedRefundTx(job), job: publicJob(job) });
+          }
           await refundJob(job, "deadline_passed_via_refund_tx");
           return jsonRes(200, { refunded: true, job: publicJob(await getJob(id)), unsignedTx: { programId: config.programId, instruction: "refund_expired", dataHex: toHex(await encodeSimpleIxData("refund_expired")), escrow: (await getJob(id)).escrowPda } });
         }

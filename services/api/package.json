@@ -5,20 +5,24 @@
   "license": "MIT",
   "type": "module",
   "main": "src/server.js",
-  "exports": { ".": "./src/app.js", "./solana": "./src/solana.js", "./verifier": "./src/verifier.js" },
+  "exports": {
+    ".": "./src/app.js",
+    "./solana": "./src/solana.js",
+    "./verifier": "./src/verifier.js"
+  },
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "test": "node --test test/",
     "e2e": "node scripts/e2e-smoke.mjs"
   },
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
+    "@solana/spl-token": "^0.4.15",
+    "@solana/web3.js": "^1.98.0",
     "ajv": "^8.17.1",
     "better-sqlite3": "^11.0.0"
-  },
-  "optionalDependencies": {},
-  "devDependencies": {
-    "@solana/web3.js": "^1.98.0"
   }
 }

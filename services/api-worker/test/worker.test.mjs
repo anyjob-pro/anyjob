@@ -146,6 +146,39 @@ test("deadline refund + dry-run + validation", async () => {
   assert.equal((await req("POST", "/v1/jobs", { wallet: client, body: jobBody({ token: "BTC" }) })).status, 400);
 });
 
+test("onchain mode (worker): claim gated until funding confirmed; settle refused not faked", async () => {
+  const oc = createHandler({ DEMO_MODE: "true", ESCROW_MODE: "onchain" }, new MemoryStore());
+  const holder = { escrowPda: null, amount: null };
+  oc.config.rpcFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const result = body.method === "getTransaction"
+      ? { meta: { err: null, loadedAddresses: { writable: [], readonly: [] } }, transaction: { message: { accountKeys: [holder.escrowPda] } } }
+      : { value: { amount: holder.amount } };
+    return { json: async () => ({ jsonrpc: "2.0", id: 1, result }) };
+  };
+  const oreq = async (method, path, { wallet, body } = {}) => {
+    const h = {};
+    if (wallet) {
+      const n = await (await oc(new Request(`http://w/v1/auth/nonce?wallet=${wallet.publicKey}`))).json();
+      h["x-wallet-address"] = wallet.publicKey; h["x-signature"] = wallet.sign(n.message); h["x-nonce"] = n.nonce;
+    }
+    const res = await oc(new Request(`http://w${path}`, { method, headers: { "content-type": "application/json", ...h }, body: body === undefined ? undefined : JSON.stringify(body) }));
+    return { status: res.status, json: await res.json().catch(() => null) };
+  };
+  const c = nKp(), w = nKp();
+  const created = await oreq("POST", "/v1/jobs", { wallet: c, body: jobBody({ title: "Worker onchain job" }) });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.job.escrowFunded, false);
+  holder.escrowPda = created.json.job.escrowPda; holder.amount = created.json.job.amountBaseUnits;
+  assert.equal((await oreq("POST", `/v1/jobs/${created.json.job.id}/claim`, { wallet: w, body: {} })).json.error.code, "ESCROW_NOT_FUNDED");
+  assert.equal((await oreq("POST", `/v1/jobs/${created.json.job.id}/escrow-tx`, { wallet: c, body: { txSignature: "sig" } })).json.funded, true);
+  assert.equal((await oreq("POST", `/v1/jobs/${created.json.job.id}/claim`, { wallet: w, body: {} })).status, 200);
+  const pass = await oreq("POST", `/v1/jobs/${created.json.job.id}/submit`, { wallet: w, body: { deliverable: { answer: "ok", score: 1 } } });
+  assert.equal(pass.json.pass, true);
+  assert.match(pass.json.settlementError ?? "", /not supported in the Workers build/);
+  assert.equal(pass.json.jobStatus, "CLAIMED");
+});
+
 test("D1 store shape: MemoryStore + fake D1 both satisfy the async KV interface", async () => {
   const { D1Store } = await import("../src/store.js");
   const rows = new Map();
